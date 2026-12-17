@@ -1,0 +1,80 @@
+name: sysstat new versions
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"      # every Monday 04:17 UTC
+  workflow_dispatch:           # manual "Run workflow" button
+
+permissions:
+  contents: write              # push the PR branch
+  pull-requests: write         # open the PR
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      missing: ${{ steps.diff.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: diff
+        name: Find sysstat tags without a sadf binary
+        run: |
+          # every release tag upstream, oldest -> newest
+          git ls-remote --tags --refs https://github.com/sysstat/sysstat \
+            | awk -F/ '{print $3}' \
+            | grep -E '^v[0-9]' \
+            | sort -V > upstream.txt
+
+          # versions we already have
+          ls inotify/bin | sed -n 's/^sadf-//p' | sort -V > have.txt
+
+          # tags upstream but not here, keeps upstream (version) order
+          missing=$(grep -vxFf have.txt upstream.txt | xargs || true)
+
+          echo "Missing: ${missing:-none}"
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.missing != ''
+    runs-on: ubuntu-latest
+    container: alpine:3.15.3   # same musl/Alpine as the inotify image
+    steps:
+      - name: Install build deps
+        run: apk add --no-cache alpine-sdk linux-headers musl-locales bash git github-cli
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build missing sadf
+        run: OUT="$GITHUB_WORKSPACE/inotify/bin" bash alpine/build.sh ${{ needs.detect.outputs.missing }}
+
+      - name: Smoke test
+        run: |
+          for t in ${{ needs.detect.outputs.missing }}; do
+            "inotify/bin/sadf-$t" -V
+          done
+
+      - name: Open PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MISSING: ${{ needs.detect.outputs.missing }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B sysstat/new-sadf
+          git add inotify/bin
+          git diff --cached --quiet && { echo "Nothing to commit"; exit 0; }
+          git commit -m "Add sadf $MISSING"
+          git push -f origin sysstat/new-sadf
+
+          # open a PR only if none is open for this branch
+          if [ -z "$(gh pr list --head sysstat/new-sadf --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base master --head sysstat/new-sadf \
+              --title "Add sadf $MISSING" \
+              --body "Built automatically in alpine:3.15.3 from upstream sysstat tags."
+          fi
